@@ -1,9 +1,18 @@
 // シルベ v7 — いま／クエスト／記録（＋受け取り箱・羅針盤・AIはシート。v6 までの部品も残してある）
-import { createStore } from './store.js?v=202611290044';
+import { createStore } from './store.js?v=202611291246';
 
 /* ================= 基本 ================= */
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+function kakuninUrl(raw) {
+  if (typeof raw !== 'string' || !/^https:\/\//i.test(raw)) return '';
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== 'https:' || url.username || url.password) return '';
+    url.search = '';
+    return url.href;
+  } catch { return ''; }
+}
 // 1日の区切りは朝4時（夜更かしのしめくくりが翌日扱いにならないように）
 const logical = () => new Date(Date.now() - 4 * 3600e3);
 const dkey = (d = logical()) => d.toLocaleDateString('sv-SE');
@@ -58,6 +67,9 @@ const BOARDS = [['ima', 'いま'], ['quest', 'クエスト'], ['log', '記録'],
 const MONITOR = /[?&]board\b/.test(location.search) || location.hash === '#board';
 if (MONITOR) tab = 'ima'; // 全画面の見た目は「作業」を見ている間だけ（render で付け外し。下のバーは薄く残して他のボードへ行けるように・2026-11-25 v6-8）
 if (!BOARDS.some(b => b[0] === tab)) tab = 'ima';
+const kcHash = () => /^#kakunin(?:\/(?:doc\/)?[\w-]{1,64})?$/.test(location.hash) ? location.hash : '';
+const kcReading = () => tab === 'kakunin' && kcHash().startsWith('#kakunin/');
+if (kcHash()) tab = 'kakunin';
 const S = { tasks: [], inbox: [], logs: [], ideas: [], meta: [], habits: [], goals: [], reviews: [] };
 const prefs = (() => { try { return JSON.parse(localStorage.getItem('shirube_prefs') || '{}'); } catch { return {}; } })();
 const savePrefs = () => { try { localStorage.setItem('shirube_prefs', JSON.stringify(prefs)); } catch {} };
@@ -206,20 +218,70 @@ function todaysWord() {
   return ls[(h + cardShift) % ls.length];
 }
 // 小さなマークダウン表示（見出し・太字・箇条書き・表・引用）
-function md(src = '') {
-  const inl = s => esc(s).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>');
-  const lines = src.split('\n'), out = []; let i = 0;
+function md(src = '', readDoc = false) {
+  const bold = s => esc(s).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>');
+  const inl = readDoc ? s => {
+    let result = '', end = 0;
+    const tokens = /\[([^\[\]\n]+)\]\((<[^>\n]+>|(?:[^()\n]|\([^()\n]*\))+)\)|`([^`\n]+)`|(<?https:\/\/[^\s<>\u3000、。）」\])]+>?)/gi;
+    for (const m of s.matchAll(tokens)) {
+      result += bold(s.slice(end, m.index));
+      if (m[3]) result += '<code>' + esc(m[3]) + '</code>';
+      else {
+        const url = kakuninUrl((m[2] || m[4]).trim().replace(/^<|>$/g, ''));
+        const label = bold(m[1] || url || m[4]);
+        result += url ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${label}</a>` : label;
+      }
+      end = m.index + m[0].length;
+    }
+    return result + bold(s.slice(end));
+  } : bold;
+  const lines = src.split(/\r?\n/), out = []; let i = 0;
+  const tableDivider = l => /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)+\|?\s*$/.test(l);
+  const listLine = /^(\s*)([-+*]|\d+[.)])[\t ]+(.*)$/;
   while (i < lines.length) {
     const l = lines[i];
-    if (/^\s*\|/.test(l)) {
-      const rows = []; while (i < lines.length && /^\s*\|/.test(lines[i])) { if (!/^\s*\|[\s:|-]+\|\s*$/.test(lines[i])) rows.push(lines[i]); i++; }
-      out.push('<div class="md-table"><table>' + rows.map((r, ri) => '<tr>' + r.trim().replace(/^\||\|$/g, '').split('|').map(c => ri ? `<td>${inl(c.trim())}</td>` : `<th>${inl(c.trim())}</th>`).join('') + '</tr>').join('') + '</table></div>');
+    const fence = readDoc && l.match(/^\s*(`{3,}|~{3,})/);
+    if (fence) {
+      const code = [];
+      const close = new RegExp('^\\s*' + fence[1][0] + '{' + fence[1].length + ',}\\s*$');
+      i++;
+      while (i < lines.length && !close.test(lines[i])) code.push(lines[i++]);
+      if (i < lines.length) i++;
+      out.push('<pre class="md-code" tabindex="0"><code>' + esc(code.join('\n')) + '</code></pre>');
       continue;
     }
-    if (/^#{1,4}\s/.test(l)) { const n = l.match(/^#+/)[0].length; out.push(`<h${Math.min(n + 2, 6)} class="md-h">${inl(l.replace(/^#+\s*/, ''))}</h${Math.min(n + 2, 6)}>`); }
+    const looseTable = readDoc && l.includes('|') && tableDivider(lines[i + 1] || '');
+    if (/^\s*\|/.test(l) || looseTable) {
+      const rows = [];
+      while (i < lines.length && (looseTable ? lines[i].includes('|') : /^\s*\|/.test(lines[i]))) {
+        if (!/^\s*\|[\s:|-]+\|\s*$/.test(lines[i]) && !(looseTable && tableDivider(lines[i]))) rows.push(lines[i]);
+        i++;
+      }
+      const scroll = readDoc ? ' tabindex="0" role="region" aria-label="表"' : '';
+      out.push('<div class="md-table"' + scroll + '><table>' + rows.map((r, ri) => '<tr>' + r.trim().replace(/^\||\|$/g, '').split('|').map(c => ri ? `<td>${inl(c.trim())}</td>` : `<th>${inl(c.trim())}</th>`).join('') + '</tr>').join('') + '</table></div>');
+      continue;
+    }
+    const first = readDoc && l.match(listLine);
+    if (first) {
+      const ordered = /^\d/.test(first[2]), tag = ordered ? 'ol' : 'ul', items = [];
+      let item = first;
+      while (item && /^\d/.test(item[2]) === ordered) {
+        const indent = Math.min(item[1].length, 8);
+        const number = ordered ? ` value="${parseInt(item[2], 10)}"` : '';
+        const offset = indent ? ` style="margin-inline-start:${indent * 0.25}rem"` : '';
+        items.push(`<li${number}${offset}>${inl(item[3])}</li>`);
+        item = lines[++i]?.match(listLine);
+      }
+      out.push(`<${tag}>${items.join('')}</${tag}>`);
+      continue;
+    }
+    if ((readDoc ? /^#{1,6}\s/ : /^#{1,4}\s/).test(l)) {
+      const n = Math.min(l.match(/^#+/)[0].length + (readDoc ? 1 : 2), 6);
+      out.push(`<h${n} class="md-h">${inl(l.replace(/^#+\s*/, ''))}</h${n}>`);
+    }
     else if (/^\s*([-*]|\d+\.)\s/.test(l)) { const ind = l.match(/^\s*/)[0].length; out.push(`<p class="md-li" style="padding-left:${12 + ind * 4}px">${inl(l.replace(/^\s*([-*]|\d+\.)\s/, ''))}</p>`); }
     else if (/^>/.test(l)) out.push(`<p class="md-note">${inl(l.replace(/^>\s?/, ''))}</p>`);
-    else if (/^---/.test(l)) out.push('<hr>');
+    else if ((readDoc ? /^[-*_]{3,}\s*$/ : /^---/).test(l)) out.push('<hr>');
     else if (l.trim()) out.push(`<p>${inl(l)}</p>`);
     i++;
   }
@@ -228,16 +290,24 @@ function md(src = '') {
 
 /* ================= 画面 ================= */
 const views = { ima: viewIma, quest: viewQuest, log: viewLog, kakunin: viewKakunin };
-const disclosureKey = summary => summary.parentElement.dataset.kcRow || summary.textContent;
+const disclosureKey = summary => summary.textContent;
+let lastKakuninMarkup = '';
 function render() {
   document.body.classList.toggle('monitor', MONITOR && tab === 'ima');
+  document.body.classList.toggle('kc-reading', kcReading());
   paintHud(); paintBand();
   document.querySelectorAll('.dock button').forEach(b => { b.classList.toggle('on', b.dataset.tab === tab); b.setAttribute('aria-current', b.dataset.tab === tab ? 'page' : 'false'); });
   const drafts = {};
   document.querySelectorAll('#view [data-form] input[name], #view [data-form] textarea[name]').forEach(e => { if (e.type !== 'checkbox' && e.value && e.dataset.typed) drafts[e.closest('[data-form]').dataset.form + '|' + e.name] = e.value; });
   const openD = [...document.querySelectorAll('#view details[open] summary')].map(disclosureKey);
   const kx = $('#view .kanban')?.scrollLeft || 0;
-  $('#view').innerHTML = views[tab]();
+  const markup = views[tab]();
+  if (tab !== 'kakunin' || markup !== lastKakuninMarkup) {
+    const readerFocused = document.activeElement?.id === 'kcReaderTitle';
+    $('#view').innerHTML = markup;
+    if (readerFocused) $('#kcReaderTitle')?.focus({ preventScroll: true });
+  }
+  lastKakuninMarkup = tab === 'kakunin' ? markup : '';
   for (const [k, v] of Object.entries(drafts)) { const [f, n] = k.split('|'); const e = $(`#view [data-form="${f}"] [name="${n}"]`); if (e) { e.value = v; e.dataset.typed = '1'; } }
   document.querySelectorAll('#view details summary').forEach(x => { if (openD.includes(disclosureKey(x))) x.parentElement.open = true; });
   const kb = $('#view .kanban'); if (kb && kx) kb.scrollLeft = kx;
@@ -1131,7 +1201,8 @@ const actions = {
   'pref-sound'() { prefs.sound = !prefs.sound; savePrefs(); if (prefs.sound) chime(); openSettings(); },
   'notify-on'() { askNotify(true); },
   export() {
-    const blob = new Blob([JSON.stringify({ exportedAt: new Date().toISOString(), ...S }, null, 2)], { type: 'application/json' });
+    const data = { exportedAt: new Date().toISOString(), ...S, meta: S.meta.filter(item => !kcLegacyDocKey(item.id)) };
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `シルベ_${dkey()}.json`; a.click();
   },
   async signout() {
@@ -1464,38 +1535,160 @@ function markCardDone(id, el) {
 }
 
 /* ---- 確認 ---- */
-function viewKakunin() {
+const KC_SECTIONS = { todo: '今やること', decide: '決めること', done: 'AIがやったこと', working: 'AI 調べ中' };
+const KC_SOURCE = { atop: 'a-TOP', today: '朝のブリーフ', night: '仕事の夜' };
+const KC_TEXT_FIELDS = ['id', 'title', 'text', 'what', 'body', 'about', 'area', 'src', 'kind', 'action',
+  'due', 'when', 'first', 'question', 'detail', 'one', 'why'];
+const KC_LINK = '#kakunin/';
+const kcId = id => typeof id === 'string' && /^[\w-]{1,64}$/.test(id);
+const kcDocId = id => typeof id === 'string' && /^[a-f0-9]{16}$/.test(id);
+const kcLegacyDocKey = id => typeof id === 'string' && id.startsWith('status-kakunin-doc-');
+const kcHasIndex = data => data?.schema === 3 || data?.schema === 4;
+let kcIndexLoad, kcDocLoad, kcShown = kcHash();
+
+// 通常は既存の live 同期を使う。一覧取得の上限や同期中などで無ければ個別に読む。
+function kcReadFile(path, done) {
+  store.readOther('shirube-data', path).then(done, () => done(null));
+}
+function kcIndex() {
   const data = meta('status-kakunin');
-  const hasData = data.schema === 3;
-  const source = { atop: 'a-TOPの夜', today: '朝のブリーフ', night: '仕事の夜' };
-  const list = key => hasData && Array.isArray(data[key]) ? data[key].filter(Boolean) : [];
-  const lines = text => esc(text).replace(/\r?\n/g, '<br>');
-  const row = (key, title, one, details) => `<details class="kc-item" data-kc-row="${esc(key)}">
-    <summary><span><b>${lines(title)}</b><small>${esc(one)}</small></span></summary>
-    <ul class="kc-detail">${details.filter(Boolean).map(line => `<li>${lines(line)}</li>`).join('')}</ul>
-  </details>`;
-  const section = (title, rows) => `<section class="card kc-section"><h2>${title}</h2>
-    ${rows.length ? rows.join('') : `<p class="muted">${hasData ? '該当する項目はありません' : '取り込み待ち'}</p>`}
+  if (kcHasIndex(data)) return data;
+  if (store?.readOther && (!kcIndexLoad || now() - kcIndexLoad.at >= 60_000)) {
+    const req = { at: now(), data: kcIndexLoad?.data };
+    kcIndexLoad = req;
+    kcReadFile('live/status-kakunin.json', value => {
+      if (kcIndexLoad !== req) return;
+      if (kcHasIndex(value)) req.data = value;
+      if (tab === 'kakunin' && !$('#dock').hidden) safeRender();
+    });
+  }
+  return kcIndexLoad?.data;
+}
+function kcDoc(id) {
+  if (!kcDocId(id) || !store?.readOther) return null;
+  if (kcDocLoad?.id !== id) {
+    const req = { id };
+    kcDocLoad = req;
+    kcReadFile(`kakunin-docs/status-kakunin-doc-${id}.json`, value => {
+      if (kcDocLoad !== req) return;
+      req.doc = value?.docId === id && typeof value.body === 'string' &&
+        (value.title == null || typeof value.title === 'string') ? value : null;
+      if (kcHash() === KC_LINK + 'doc/' + id && !$('#dock').hidden) safeRender();
+    });
+  }
+  return kcDocLoad.doc;
+}
+function kcRows(data, key) {
+  return (Array.isArray(data?.[key]) ? data[key] : []).flatMap((item, index) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item) ||
+        !KC_TEXT_FIELDS.every(field => item[field] == null || typeof item[field] === 'string') ||
+        item.look != null && !Array.isArray(item.look) ||
+        item.minutes != null && !Number.isInteger(item.minutes) ||
+        ![item.title, item.text, item.what, item.detail, item.one, item.first, item.question].some(value => value?.trim())) return [];
+    const id = kcId(item.id) ? item.id : `${key}-${index + 1}`;
+    const number = typeof item.number === 'string' || Number.isInteger(item.number) ? item.number : undefined;
+    const fallbackTitle = item.kind === 'job' ? 'AIの確認 ' + (number || index + 1) : item.about || KC_SECTIONS[key];
+    const title = (item.title || item.text || item.id || fallbackTitle).split(/\r?\n/)[0]
+      .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+      .replace(/\s*→\s*[<`]?(?:https?:\/\/|\/Users\/|~\/|projects\/|_system\/).*$/i, '')
+      .replace(/(?:https?:\/\/|\/Users\/|~\/|projects\/|_system\/)[^\s、。）」』\]}>]+`?/gi, '')
+      .replace(/^[\s#>*+-]+/, '').replace(/[\x60*]/g, '').trim() || fallbackTitle;
+    const area = item.area || (key === 'done' ? item.about : '') ||
+      (Object.hasOwn(KC_SOURCE, item.src) ? KC_SOURCE[item.src] : item.about || '');
+    const action = key === 'done' && (item.action ??
+      (item.what || item.text || '').match(/[（(]木村さんがやること[：:]\s*([^）)]+)/)?.[1]);
+    return [{ ...item, id, title, area, action: action && !/^(?:なし|特になし)(?:[。\s]|$)/.test(action), key }];
+  });
+}
+function kcRow(item) {
+  const tags = [Number.isInteger(item.minutes) ? `${item.minutes}分` : '', item.due ? '期限 ' + item.due : '', item.about || item.area].filter(Boolean);
+  return `<a class="kc-item${item.action ? ' kc-action' : ''}" href="${KC_LINK + item.id}" data-kc-nav data-kc-id="${item.id}">
+    <span class="kc-item-text"><span class="kc-title">${esc(item.title)}</span>
+    ${tags.length ? `<span class="kc-tags">${tags.map(tag => `<span>${esc(tag)}</span>`).join('')}</span>` : ''}</span>
+  </a>`;
+}
+function kcDoneRows(list) {
+  const groups = new Map();
+  for (const item of list) {
+    const name = item.about || item.area || '作業記録';
+    if (!groups.has(name)) groups.set(name, []);
+    groups.get(name).push(item);
+  }
+  return [...groups].sort((a, b) => Number(b[1].some(item => item.action)) - Number(a[1].some(item => item.action)))
+    .map(([name, items]) => `<div class="kc-group"><h3>${esc(name)}</h3>${items
+      .sort((a, b) => Number(!!b.action) - Number(!!a.action)).map(kcRow).join('')}</div>`).join('');
+}
+function kcSection(key, items, hasData) {
+  const rows = key === 'done' ? kcDoneRows(items) : items.map(kcRow).join('');
+  return `<section class="card kc-section"><h2>${KC_SECTIONS[key]}</h2>
+    ${rows || `<p class="muted">${hasData ? '該当する項目はありません' : '取り込み待ち'}</p>`}
   </section>`;
-  return `<div class="kc-board">
-    <p class="kc-note muted">承認ウィンドウ（7:30・20:00）か、この会話で返事してください</p>
-    ${section('今やること', list('todo').map((item, i) =>
-      row('kc:todo:' + i, item.text, item.about || source[item.src] || item.area, [
-        '区分 ' + (item.area || '未設定'),
-        item.due ? '期限 ' + item.due : '期限の記載なし',
-        Number.isInteger(item.minutes) ? '目安 ' + item.minutes + '分' : '所要時間の記載なし',
-      ])))}
-    ${section('決めること', list('decide').map((item, i) => item.kind === 'job'
-      ? row('kc:job:' + i, item.title || 'AIの確認 ' + (item.number || i + 1),
-        item.about || '木村さんの返事を待っている会話', [
-        item.first, item.question ? '確認待ち ' + item.question : '', 'Yes で続ける',
-      ])
-      : row('kc:decide:' + item.id, item.title || item.id,
-        item.about || item.one, [item.detail || item.one])))}
-    ${section('AIがやったこと', list('done').map((item, i) =>
-      row('kc:done:' + i, item.text, item.about || '作業記録', ['記録日時 ' + item.when])))}
-    ${section('調べ中', list('working').map((item, i) =>
-      row('kc:work:' + i, item.text, item.about || '進めている会話', ['取り込み時点で作業中です。'])))}
+}
+function kcReader(title, body, isDoc = false) {
+  return `<article class="wide kc-reader no-swipe">
+    <div class="kc-reader-bar"><button class="btn kc-back" type="button" data-kc-back>
+      <span aria-hidden="true">‹</span> ${isDoc && history.state?.kcBack ? '詳細へ戻る' : '一覧へ戻る'}</button></div>
+    <h1 id="kcReaderTitle" tabindex="-1">${esc(title)}</h1>${body}
+  </article>`;
+}
+function kcLook(look) {
+  const entries = (Array.isArray(look) ? look : []).flatMap(entry => {
+    if (!entry || typeof entry !== 'object' || entry.label != null && typeof entry.label !== 'string') return [];
+    if (kcDocId(entry.docId)) {
+      if (typeof entry.withheldNote === 'string' && entry.withheldNote) {
+        return [`<div class="md kc-mac-note"><p><strong>${esc(entry.label || '資料')}</strong><br>${esc(entry.withheldNote)}</p></div>`];
+      }
+      return [`<a href="${KC_LINK}doc/${entry.docId}" data-kc-nav>${esc(entry.label || '資料を読む')}</a>`];
+    }
+    const url = kakuninUrl(entry.url);
+    return url ? [`<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(entry.label || new URL(url).hostname)}<span aria-hidden="true">↗</span></a>`] : [];
+  });
+  if (!entries.length) return '<p class="muted">見る物：この項目の文だけ</p>';
+  return '<section class="kc-look"><h2>見るもの</h2>' + entries.join('') + '</section>';
+}
+function kcDetail(item) {
+  const job = item.kind === 'job';
+  const what = item.what || (job
+    ? [item.first, item.question && '確認待ち ' + item.question].filter(Boolean).join('\n')
+    : item.detail || item.text || item.one);
+  return kcReader(item.title, `<div class="card kc-detail">
+    <dl class="kc-facts">
+      <div><dt>時間</dt><dd>${Number.isInteger(item.minutes) ? item.minutes + '分' : '記載なし'}</dd></div>
+      <div><dt>期限</dt><dd>${esc(item.due || '記載なし')}</dd></div>
+      ${item.area ? `<div><dt>案件</dt><dd>${esc(item.area)}</dd></div>` : ''}
+      ${item.when ? `<div><dt>記録日時</dt><dd>${esc(item.when)}</dd></div>` : ''}
+    </dl>
+    <section><h2>${item.key === 'done' ? '何をしたか' : item.key === 'working' ? '何を調べているか' : '何をするか'}</h2>
+      <div class="md">${md(String(what || (job ? '木村さんの返事を待っている会話' : item.title)), true)}</div>
+    </section>
+    ${item.why ? `<section><h2>なぜ</h2><div class="md">${md(String(item.why), true)}</div></section>` : ''}
+    ${kcLook(item.look)}
+    ${item.key === 'decide' ? '<p class="muted">承認ウィンドウ（7:30・20:00）か、この会話で返事してください</p>' : ''}
+    ${job ? '<p>Yes で続ける</p>' : ''}
+  </div>`);
+}
+function viewKakunin() {
+  const route = kcHash().slice(KC_LINK.length);
+  if (route.startsWith('doc/')) {
+    const doc = kcDoc(route.slice(4));
+    if (!doc) return kcReader('資料', `<p role="status">${doc === null ? '資料を読み込めませんでした。項目から開き直してください。' : '資料を読み込み中…'}</p>`, true);
+    const content = typeof doc.withheldNote === 'string' && doc.withheldNote
+      ? `<p>${esc(doc.withheldNote)}</p>`
+      : md(doc.body, true);
+    return kcReader(doc.title || '資料', `<div class="card md kc-doc">${content}</div>`, true);
+  }
+  const data = kcIndex();
+  const keys = Object.keys(KC_SECTIONS);
+  const lists = Object.fromEntries(keys.map(key => [key, kcRows(data, key)]));
+  if (route) {
+    const item = keys.flatMap(key => lists[key]).find(item => item.id === route);
+    if (item) return kcDetail(item);
+    return kcReader('確認', `<p role="status">${data ? 'この項目は現在の一覧にありません。' : '一覧の取り込み待ちです。'}</p>`);
+  }
+  const total = lists.todo.reduce((sum, item) => sum + (Number.isInteger(item.minutes) ? item.minutes : 0), 0);
+  return `<div class="wide kc-board">
+    <p class="kc-summary">今やること ${lists.todo.length}件・合計 ${total}分／決めること ${lists.decide.length}件／AIがやったこと ${lists.done.length}件</p>
+    ${keys.filter(key => key !== 'working' || lists[key].length).map(key => kcSection(key, lists[key], !!data)).join('')}
   </div>`;
 }
 
@@ -1883,6 +2076,17 @@ function workoutCard() {
 }
 
 document.addEventListener('click', e => {
+  const kc = e.target.closest('[data-kc-nav], [data-kc-back]');
+  if (kc && !e.defaultPrevented && !(e.button > 0 || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey)) {
+    e.preventDefault();
+    if (kc.hasAttribute('data-kc-back')) kcBack();
+    else {
+      if (!kcReading()) boardScroll.kakunin = scrollY;
+      history.pushState({ kcBack: true }, '', kc.getAttribute('href'));
+      syncKakuninRoute();
+    }
+    return;
+  }
   const chip = e.target.closest('[data-group] .chip');
   if (chip) {
     chip.parentElement.querySelectorAll('.chip').forEach(c => c.classList.toggle('on', c === chip));
@@ -1910,6 +2114,11 @@ document.addEventListener('submit', e => {
   if (inView) { pending = false; safeRender(); if (name === 'quick' && device() === 'pc') requestAnimationFrame(() => $('[data-form=quick] input')?.focus()); }
 });
 document.addEventListener('keydown', e => {
+  if ($('#dock').hidden) return;
+  if (kcReading() && !sheetOpen) {
+    if (e.key === 'Escape') kcBack();
+    return;
+  }
   if (e.key === 'Escape') closeSheet();
   if (e.target.matches('input,textarea') || e.metaKey || e.ctrlKey) return;
   const map = { 0: 'ima', 1: 'ima', 2: 'quest', 3: 'log' };
@@ -1920,11 +2129,47 @@ document.addEventListener('keydown', e => {
   if (e.key === 'n') { e.preventDefault(); actions['add-open'](); }
 });
 const boardScroll = {};
+function syncKakuninRoute() {
+  const next = kcHash(), previous = kcShown;
+  if (next === previous || $('#dock').hidden) return;
+  kcShown = next;
+  if (tab !== 'kakunin') {
+    if (!next) return;
+    boardScroll[tab] = scrollY;
+    tab = 'kakunin';
+  }
+  kcDocLoad = null;
+  render();
+  if (kcReading()) {
+    scrollTo({ top: 0 });
+    $('#kcReaderTitle')?.focus({ preventScroll: true });
+  } else {
+    scrollTo({ top: boardScroll.kakunin || 0 });
+    const id = previous.slice(KC_LINK.length);
+    if (kcId(id)) $(`[data-kc-id="${id}"]`)?.focus({ preventScroll: true });
+  }
+}
+function kcBack() {
+  if (history.state?.kcBack) {
+    history.back();
+  } else {
+    history.replaceState(null, '', '#kakunin');
+    syncKakuninRoute();
+  }
+}
+addEventListener('popstate', syncKakuninRoute);
+addEventListener('hashchange', syncKakuninRoute);
 function setTab(t, dir) {
+  if ($('#dock').hidden) return;
   if (t === 'compass') { actions['compass-open'](); return; }
   if (t === 'inbox') { actions['inbox-open'](); return; }
   if (OLD_TAB[t]) t = OLD_TAB[t];
   if (t === tab) { scrollTo({ top: 0, behavior: 'smooth' }); return; }
+  if (tab === 'kakunin' && kcHash()) {
+    history.replaceState(null, '', location.pathname + location.search);
+    kcShown = '';
+    kcDocLoad = null;
+  }
   boardScroll[tab] = scrollY;
   const from = BOARDS.findIndex(b => b[0] === tab), to = BOARDS.findIndex(b => b[0] === t);
   tab = t; try { localStorage.setItem('shirube_tab', t); } catch {}
@@ -2106,8 +2351,11 @@ const COLLS = ['tasks', 'inbox', 'logs', 'ideas', 'meta', 'habits', 'goals', 're
 async function restoreFrom(data, label) {
   let n = 0;
   for (const c of COLLS) {
-    const rows = Array.isArray(data[c]) ? data[c] : data[c] && typeof data[c] === 'object' ? Object.entries(data[c]).map(([id, v]) => ({ id, ...v })) : [];
-    const clean = rows.filter(r => r && typeof r.id === 'string' && !(c === 'meta' && ['ai', 'bible'].includes(r.id)));
+    const entries = data[c] && typeof data[c] === 'object' ? data[c] : {};
+    const rows = Array.isArray(entries) ? entries : Object.entries(entries)
+      .filter(([id]) => c !== 'meta' || !kcLegacyDocKey(id)).map(([id, v]) => ({ id, ...v }));
+    const clean = rows.filter(r => r && typeof r.id === 'string'
+      && !(c === 'meta' && (['ai', 'bible'].includes(r.id) || kcLegacyDocKey(r.id))));
     if (clean.length) { await store.batchSet(c, clean); n += clean.length; }
   }
   toast(`${label}：${n}件を戻しました`);
@@ -2146,6 +2394,10 @@ $('#fab').onclick = () => actions['add-open']();
 
 /* ================= ログイン ================= */
 function gate() {
+  kcIndexLoad = kcDocLoad = undefined;
+  lastKakuninMarkup = '';
+  S.meta = S.meta.filter(item => item.id !== 'status-kakunin' && !kcLegacyDocKey(item.id));
+  document.body.classList.remove('kc-reading');
   $('#dock').hidden = true; $('#fab').hidden = true; $('.hud').classList.add('dim');
   $('#view').innerHTML = `<div class="gate"><section class="card">
     <img src="icon.svg" alt="" width="64" height="64" class="gate-icon"><h1>シルベ</h1><p class="muted">自分専用の相棒アプリ</p>
@@ -2168,12 +2420,22 @@ const online = () => { $('#net').hidden = navigator.onLine; };
 addEventListener('online', online); addEventListener('offline', online);
 paintSky(); online();
 let lastDay = dkey();
-setInterval(() => { paintSky(); if (dkey() !== lastDay) { lastDay = dkey(); safeRender(); } else if (tab === 'ima' && !sheetOpen) safeRender(); }, 60e3);
+setInterval(() => {
+  paintSky();
+  if (dkey() !== lastDay) {
+    lastDay = dkey();
+    safeRender();
+  } else if ((tab === 'ima' && !sheetOpen)
+      || (tab === 'kakunin' && !kcHasIndex(meta('status-kakunin')) && !kcHash().startsWith(KC_LINK + 'doc/'))) {
+    safeRender();
+  }
+}, 60e3);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) { paintSky(); safeRender(); } });
 
 let raf, pending = false;
 // 入力中は描き直さない（書きかけが消えないように）。手を離したら反映する
 function safeRender() {
+  if ($('#dock').hidden) return;
   const a = document.activeElement;
   if ((a && a.closest('#view') && /INPUT|TEXTAREA/.test(a.tagName)) || dragging) { pending = true; paintHud(); return; }
   pending = false; render();
@@ -2193,6 +2455,8 @@ catch (e) {
 }
 store.onAuth(user => {
   if (!user) return gate();
+  kcShown = kcHash();
+  if (kcShown) tab = 'kakunin';
   $('#dock').hidden = false; $('.hud').classList.remove('dim');
   booting = true; const arrived = new Set(); setTimeout(() => { booting = false; }, 15000);
   Object.keys(S).forEach(c => store.watch(c, rows => {

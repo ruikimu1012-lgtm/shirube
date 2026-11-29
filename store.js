@@ -1,6 +1,6 @@
 // データの置き場所。firebase-config.js が空なら「この端末だけ」（お試し）、入っていればクラウド（Firebase）
-import { firebaseConfig } from './firebase-config.js?v=202611290044';
-import { githubConfig } from './github-config.js?v=202611290044';
+import { firebaseConfig } from './firebase-config.js?v=202611291246';
+import { githubConfig } from './github-config.js?v=202611291246';
 
 const SDK = 'https://www.gstatic.com/firebasejs/11.0.2/';
 export const COLS = ['tasks', 'inbox', 'logs', 'ideas', 'meta', 'habits', 'goals', 'reviews'];
@@ -39,6 +39,14 @@ function githubStore(cfg) {
   const fail = r => { const e = new Error('github ' + r.status); e.status = r.status; e.code = r.status === 401 ? 'auth/expired' : 'network'; throw e; };
   const fileCache = LS.get('shirube.gh.files') || {};
   let base = LS.get(KC) || { state: { v: 1, cols: {} }, inbox: {}, live: {} };
+  const legacyKakuninDoc = name => name.startsWith('status-kakunin-doc-');
+  const dropLegacyDocs = (entries, prefix, storageKey, value) => {
+    const stale = Object.keys(entries).filter(key => key.startsWith(prefix) && legacyKakuninDoc(key.slice(prefix.length)));
+    for (const key of stale) delete entries[key];
+    if (stale.length) LS.set(storageKey, value);
+  };
+  dropLegacyDocs(fileCache, 'live/', 'shirube.gh.files', fileCache);
+  dropLegacyDocs(base.live || {}, '', KC, base);
   let ops = LS.get(KQ) || [];
   let busy = false, timer = null, lastPut = 0, poll = null;
   const subs = {}, errs = {};
@@ -75,7 +83,8 @@ function githubStore(cfg) {
   }
   async function getDir(dir) {
     const r = await api(`contents/${dir}?ref=main&t=${Date.now()}`); if (r.status === 404) return {}; if (!r.ok) fail(r);
-    const files = (await r.json()).filter(f => f.name.endsWith('.json')).sort((a, b) => a.name < b.name ? 1 : -1).slice(0, 300);
+    const files = (await r.json()).filter(f => f.name.endsWith('.json') && (dir !== 'live' || !legacyKakuninDoc(f.name)))
+      .sort((a, b) => a.name < b.name ? 1 : -1).slice(0, 300);
     const out = {};
     await Promise.all(files.map(async f => {
       const id = f.name.replace(/\.json$/, ''), ck = dir + '/' + f.name, c = fileCache[ck];
