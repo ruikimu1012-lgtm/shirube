@@ -1,5 +1,5 @@
 // シルベ v7 — いま／クエスト／記録（＋受け取り箱・羅針盤・AIはシート。v6 までの部品も残してある）
-import { createStore } from './store.js?v=202611291246';
+import { createStore } from './store.js?v=202612011729';
 
 /* ================= 基本 ================= */
 const $ = s => document.querySelector(s);
@@ -1536,6 +1536,7 @@ function markCardDone(id, el) {
 
 /* ---- 確認 ---- */
 const KC_SECTIONS = { todo: '今やること', decide: '決めること', done: 'AIがやったこと', working: 'AI 調べ中' };
+const KC_ALL_FILTERS = { all: '全部', tree: '個人', atop: 'a-TOP' };
 const KC_SOURCE = { atop: 'a-TOP', today: '朝のブリーフ', night: '仕事の夜' };
 const KC_TEXT_FIELDS = ['id', 'title', 'text', 'what', 'body', 'about', 'area', 'src', 'kind', 'action',
   'due', 'when', 'first', 'question', 'detail', 'one', 'why'];
@@ -1545,6 +1546,7 @@ const kcDocId = id => typeof id === 'string' && /^[a-f0-9]{16}$/.test(id);
 const kcLegacyDocKey = id => typeof id === 'string' && id.startsWith('status-kakunin-doc-');
 const kcHasIndex = data => data?.schema === 3 || data?.schema === 4;
 let kcIndexLoad, kcDocLoad, kcShown = kcHash();
+let kcAllFilter = 'all', kcAllStoppedOpen = false;
 
 // 通常は既存の live 同期を使う。一覧取得の上限や同期中などで無ければ個別に読む。
 function kcReadFile(path, done) {
@@ -1600,11 +1602,26 @@ function kcRows(data, key) {
     return [{ ...item, id, title, area, action: action && !/^(?:なし|特になし)(?:[。\s]|$)/.test(action), key }];
   });
 }
+function kcAllRows(data) {
+  if (data?.schema !== 4 || !Array.isArray(data.all)) return [];
+  return data.all.flatMap(item => {
+    if (!kcId(item?.id) || typeof item.task !== 'string' || !item.task.trim() ||
+        !['tree', 'atop'].includes(item.src) ||
+        !['area', 'due', 'dueKey', 'note', 'place'].every(key => item[key] == null || typeof item[key] === 'string')) return [];
+    const title = item.task.replace(/^【(?:期限切れ|止め|保留)(?=[】・：:（(\s])[^】]*】\s*/, '')
+      .replace(/[`*]/g, '').trim() || item.task;
+    return [{ ...item, key: 'all', title }];
+  });
+}
 function kcRow(item) {
-  const tags = [Number.isInteger(item.minutes) ? `${item.minutes}分` : '', item.due ? '期限 ' + item.due : '', item.about || item.area].filter(Boolean);
-  return `<a class="kc-item${item.action ? ' kc-action' : ''}" href="${KC_LINK + item.id}" data-kc-nav data-kc-id="${item.id}">
+  const duration = Number.isInteger(item.minutes) ? `${item.minutes}分` : '';
+  const allTask = item.key === 'all';
+  const due = item.due ? (allTask && item.due === '期限なし' ? item.due : '期限 ' + item.due) : '';
+  const tags = (allTask ? [due || '期限なし', item.area, duration] : [duration, due, item.about || item.area]).filter(Boolean);
+  if (allTask && item.overdue) tags.unshift('期限切れ');
+  return `<a class="kc-item${item.action ? ' kc-action' : ''}${allTask ? ' kc-ledger-item' : ''}" href="${KC_LINK + item.id}" data-kc-nav data-kc-id="${item.id}">
     <span class="kc-item-text"><span class="kc-title">${esc(item.title)}</span>
-    ${tags.length ? `<span class="kc-tags">${tags.map(tag => `<span>${esc(tag)}</span>`).join('')}</span>` : ''}</span>
+    ${tags.length ? `<span class="kc-tags">${tags.map((tag, index) => `<span${allTask && item.overdue && !index ? ' class="kc-overdue"' : ''}>${esc(tag)}</span>`).join('')}</span>` : ''}</span>
   </a>`;
 }
 function kcDoneRows(list) {
@@ -1622,6 +1639,21 @@ function kcSection(key, items, hasData) {
   const rows = key === 'done' ? kcDoneRows(items) : items.map(kcRow).join('');
   return `<section class="card kc-section"><h2>${KC_SECTIONS[key]}</h2>
     ${rows || `<p class="muted">${hasData ? '該当する項目はありません' : '取り込み待ち'}</p>`}
+  </section>`;
+}
+function kcAllSection(items, hasData) {
+  const filtered = items.filter(item => kcAllFilter === 'all' || item.src === kcAllFilter);
+  const ordered = filtered.sort((a, b) => Number(!!b.overdue) - Number(!!a.overdue) ||
+    (a.dueKey || '9999-99-99').localeCompare(b.dueKey || '9999-99-99'));
+  const active = ordered.filter(item => !item.stopped);
+  const stopped = ordered.filter(item => item.stopped);
+  return `<section class="card kc-section">
+    <h2>やること 全部${hasData ? `（${filtered.length}件）` : ''}</h2>
+    <div class="kc-all-filters" role="group" aria-label="分野で絞る">
+      ${Object.entries(KC_ALL_FILTERS).map(([key, label]) => `<button type="button" data-kc-filter="${key}" aria-pressed="${key === kcAllFilter}">${label}</button>`).join('')}
+    </div>
+    ${active.map(kcRow).join('') || (!stopped.length ? `<p class="muted">${hasData ? '該当する項目はありません' : '取り込み待ち'}</p>` : '')}
+    ${stopped.length ? `<details class="kc-all-stopped"${kcAllStoppedOpen ? ' open' : ''}><summary>止めている物 ${stopped.length}件</summary>${stopped.map(kcRow).join('')}</details>` : ''}
   </section>`;
 }
 function kcReader(title, body, isDoc = false) {
@@ -1648,21 +1680,24 @@ function kcLook(look) {
 }
 function kcDetail(item) {
   const job = item.kind === 'job';
-  const what = item.what || (job
+  const allTask = item.key === 'all';
+  const what = item.task || item.what || (job
     ? [item.first, item.question && '確認待ち ' + item.question].filter(Boolean).join('\n')
     : item.detail || item.text || item.one);
   return kcReader(item.title, `<div class="card kc-detail">
     <dl class="kc-facts">
       <div><dt>時間</dt><dd>${Number.isInteger(item.minutes) ? item.minutes + '分' : '記載なし'}</dd></div>
-      <div><dt>期限</dt><dd>${esc(item.due || '記載なし')}</dd></div>
-      ${item.area ? `<div><dt>案件</dt><dd>${esc(item.area)}</dd></div>` : ''}
+      <div><dt>期限</dt><dd>${esc(item.due || '記載なし')}${allTask && item.overdue ? '（期限切れ）' : ''}</dd></div>
+      ${item.area ? `<div><dt>${allTask ? '分野' : '案件'}</dt><dd>${esc(item.area)}</dd></div>` : ''}
       ${item.when ? `<div><dt>記録日時</dt><dd>${esc(item.when)}</dd></div>` : ''}
     </dl>
     <section><h2>${item.key === 'done' ? '何をしたか' : item.key === 'working' ? '何を調べているか' : '何をするか'}</h2>
       <div class="md">${md(String(what || (job ? '木村さんの返事を待っている会話' : item.title)), true)}</div>
     </section>
     ${item.why ? `<section><h2>なぜ</h2><div class="md">${md(String(item.why), true)}</div></section>` : ''}
-    ${kcLook(item.look)}
+    ${allTask && item.note ? `<section><h2>メモ</h2><p>${esc(item.note)}</p></section>` : ''}
+    ${allTask && item.place ? `<section><h2>置き場所</h2><p>${esc(item.place.replace(/`/g, ''))}</p></section>` : ''}
+    ${!allTask || item.look?.length ? kcLook(item.look) : ''}
     ${item.key === 'decide' ? '<p class="muted">承認ウィンドウ（7:30・20:00）か、この会話で返事してください</p>' : ''}
     ${job ? '<p>Yes で続ける</p>' : ''}
   </div>`);
@@ -1680,14 +1715,16 @@ function viewKakunin() {
   const data = kcIndex();
   const keys = Object.keys(KC_SECTIONS);
   const lists = Object.fromEntries(keys.map(key => [key, kcRows(data, key)]));
+  const allTasks = kcAllRows(data);
   if (route) {
-    const item = keys.flatMap(key => lists[key]).find(item => item.id === route);
+    const item = allTasks.find(item => item.id === route) || keys.flatMap(key => lists[key]).find(item => item.id === route);
     if (item) return kcDetail(item);
     return kcReader('確認', `<p role="status">${data ? 'この項目は現在の一覧にありません。' : '一覧の取り込み待ちです。'}</p>`);
   }
   const total = lists.todo.reduce((sum, item) => sum + (Number.isInteger(item.minutes) ? item.minutes : 0), 0);
   return `<div class="wide kc-board">
     <p class="kc-summary">今やること ${lists.todo.length}件・合計 ${total}分／決めること ${lists.decide.length}件／AIがやったこと ${lists.done.length}件</p>
+    ${kcAllSection(allTasks, data?.schema === 4 && Array.isArray(data.all))}
     ${keys.filter(key => key !== 'working' || lists[key].length).map(key => kcSection(key, lists[key], !!data)).join('')}
   </div>`;
 }
@@ -2076,12 +2113,22 @@ function workoutCard() {
 }
 
 document.addEventListener('click', e => {
+  const filter = e.target.closest('[data-kc-filter]');
+  if (filter && Object.hasOwn(KC_ALL_FILTERS, filter.dataset.kcFilter)) {
+    kcAllFilter = filter.dataset.kcFilter;
+    render();
+    $(`[data-kc-filter="${kcAllFilter}"]`)?.focus({ preventScroll: true });
+    return;
+  }
   const kc = e.target.closest('[data-kc-nav], [data-kc-back]');
   if (kc && !e.defaultPrevented && !(e.button > 0 || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey)) {
     e.preventDefault();
     if (kc.hasAttribute('data-kc-back')) kcBack();
     else {
-      if (!kcReading()) boardScroll.kakunin = scrollY;
+      if (!kcReading()) {
+        boardScroll.kakunin = scrollY;
+        kcAllStoppedOpen = !!$('.kc-all-stopped')?.open;
+      }
       history.pushState({ kcBack: true }, '', kc.getAttribute('href'));
       syncKakuninRoute();
     }
@@ -2097,6 +2144,9 @@ document.addEventListener('click', e => {
   if (b && actions[b.dataset.act]) { e.preventDefault(); fromSheet = !!b.closest('#sheet'); actions[b.dataset.act](b.dataset.id, b); fromSheet = false; return; }
   const d = e.target.closest('.dock button'); if (d) setTab(d.dataset.tab);
 });
+document.addEventListener('toggle', e => {
+  if (e.target.matches('.kc-all-stopped') && e.target.isConnected) kcAllStoppedOpen = e.target.open;
+}, true);
 document.addEventListener('input', e => { if (e.target.closest?.('#view [data-form]')) e.target.dataset.typed = '1'; });
 document.addEventListener('change', e => {
   if (e.target.name === 'useScore') {

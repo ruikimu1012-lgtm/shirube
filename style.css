@@ -682,6 +682,14 @@ body.monitor .ima-misc{display:none}
 .kc-section{padding:12px 15px}
 .kc-section h2,.kc-detail h2{font-size:17px;line-height:1.4}
 .kc-section h2{margin:2px 0 9px}
+.kc-all-filters{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-bottom:10px}
+.kc-all-filters button{
+  min-width:0;min-height:44px;padding:4px 2px;border:1px solid var(--hair);border-radius:10px;
+  background:var(--card2);color:var(--sub);font-size:14px;font-weight:700
+}
+.kc-all-filters button[aria-pressed="true"]{border-color:var(--accent);color:var(--ink)}
+.kc-all-stopped{border-top:1px solid var(--hair)}
+.kc-all-stopped summary{min-height:44px;padding:9px 2px;color:var(--sub);font-weight:700;cursor:pointer}
 .kc-group + .kc-group{margin-top:10px}
 .kc-group h3{padding:4px 1px;color:var(--sub);font-size:14px;overflow-wrap:anywhere}
 .kc-item{
@@ -695,14 +703,16 @@ body.monitor .ima-misc{display:none}
 }
 .kc-item-text{display:block;min-width:0}
 .kc-title{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:16px}
+.kc-ledger-item .kc-title{white-space:normal;overflow-wrap:anywhere}
 .kc-action .kc-title{font-weight:700}
 .kc-tags{display:flex;gap:4px;flex-wrap:wrap;margin-top:4px;color:var(--sub);font-size:12px}
 .kc-tags > span{
   min-width:0;max-width:100%;padding:1px 7px;border-radius:99px;
   background:var(--card2);box-shadow:inset 0 0 0 1px var(--hair);overflow-wrap:anywhere
 }
+.kc-tags > .kc-overdue{background:color-mix(in srgb,var(--red) 22%,var(--card2));color:var(--ink);font-weight:700}
 .kc-item:active,.kc-look a:active{background:var(--card2)}
-.kc-item:focus-visible,.kc-back:focus-visible,.kc-look a:focus-visible{outline:2px solid currentColor;outline-offset:2px;border-radius:6px}
+.kc-item:focus-visible,.kc-back:focus-visible,.kc-look a:focus-visible,.kc-all-filters button:focus-visible,.kc-all-stopped summary:focus-visible{outline:2px solid currentColor;outline-offset:2px;border-radius:6px}
 
 body.kc-reading .hud,body.kc-reading .band,body.kc-reading .dock,body.kc-reading .dots{display:none}
 body.kc-reading .shell{
