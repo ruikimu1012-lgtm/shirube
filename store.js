@@ -1,6 +1,6 @@
 // データの置き場所。firebase-config.js が空なら「この端末だけ」（お試し）、入っていればクラウド（Firebase）
-import { firebaseConfig } from './firebase-config.js?v=202612011729';
-import { githubConfig } from './github-config.js?v=202612011729';
+import { firebaseConfig } from './firebase-config.js?v=202612021800';
+import { githubConfig } from './github-config.js?v=202612021800';
 
 const SDK = 'https://www.gstatic.com/firebasejs/11.0.2/';
 export const COLS = ['tasks', 'inbox', 'logs', 'ideas', 'meta', 'habits', 'goals', 'reviews'];
@@ -52,9 +52,35 @@ function githubStore(cfg) {
   const subs = {}, errs = {};
   let authCb = null;
 
+  const mergeDecision = (saved, incoming) => {
+    const latest = saved?.at > incoming.at ? saved : incoming;
+    const cancels = new Map();
+    for (const value of [saved, incoming]) {
+      if (!Array.isArray(value?.cancels)) continue;
+      for (const cancel of value.cancels) {
+        if (!Number.isSafeInteger(cancel?.at) || !Number.isSafeInteger(cancel.of)) continue;
+        if (!cancels.has(cancel.of) || cancel.at < cancels.get(cancel.of).at) cancels.set(cancel.of, cancel);
+      }
+    }
+    return cancels.size ? { ...latest, cancels: [...cancels.values()] } : latest;
+  };
   const applyOp = (st, op) => {
     st.cols ||= {}; const col = st.cols[op.c] ||= {};
-    if (op.op === 'set') col[op.id] = op.merge ? { ...(col[op.id] || {}), ...op.data } : op.data;
+    if (op.op === 'map') {
+      const doc = col[op.id] || {};
+      if (op.id === 'decide' && !op.map) {
+        col[op.id] = { ...doc };
+        for (const [key, value] of Object.entries(op.data)) col[op.id][key] = mergeDecision(doc[key], value);
+      } else if (op.map) {
+        const entries = { ...doc[op.map] };
+        if (op.pruneBefore) {
+          for (const [key, value] of Object.entries(entries)) if ((value?.at || 0) < op.pruneBefore) delete entries[key];
+        }
+        col[op.id] = { ...doc, [op.map]: { ...entries, ...op.data } };
+      } else {
+        col[op.id] = { ...doc, ...op.data };
+      }
+    } else if (op.op === 'set') col[op.id] = op.merge ? { ...(col[op.id] || {}), ...op.data } : op.data;
     else if (op.op === 'del') delete col[op.id];
   };
   const clone = o => JSON.parse(JSON.stringify(o));
@@ -148,6 +174,11 @@ function githubStore(cfg) {
     watch(c, cb, onErr) { (subs[c] ||= []).push(cb); errs[c] = onErr; cb(rows(c, current())); },
     async add(c, data) { const id = newId(); ops.push({ op: 'set', c, id, data }); persist(); emitAll(); schedule(); return id; },
     async set(c, id, data, merge = true) { ops.push({ op: 'set', c, id, data, merge }); persist(); emitAll(); schedule(); },
+    async setMetaEntries(entries) {
+      // 読み直した state にキー単位で重ねる。
+      ops.push(...entries.map(({ id, map, key, value, pruneBefore }) => ({ op: 'map', c: 'meta', id, map, pruneBefore, data: { [key]: value } })));
+      persist(); emitAll(); schedule();
+    },
     async del(c, id) { ops.push(c === 'inbox' ? { op: 'set', c, id, data: { _del: true }, merge: true } : { op: 'del', c, id }); persist(); emitAll(); schedule(); },
     async batchSet(c, list) { list.forEach(({ id, ...v }) => ops.push({ op: 'set', c, id, data: v, merge: true })); persist(); emitAll(); await flush(); },
     dump() { const st = current(); const o = {}; COLS.forEach(c => { o[c] = Object.fromEntries(rows(c, st).map(({ id, ...v }) => [id, v])); }); return o; },

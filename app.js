@@ -1,5 +1,6 @@
 // シルベ v7 — いま／クエスト／記録（＋受け取り箱・羅針盤・AIはシート。v6 までの部品も残してある）
-import { createStore } from './store.js?v=202612011729';
+import { createStore } from './store.js?v=202612021800';
+import './command-policy.js';
 
 /* ================= 基本 ================= */
 const $ = s => document.querySelector(s);
@@ -65,10 +66,14 @@ if (OLD_TAB[tab]) tab = OLD_TAB[tab];
 const BOARDS = [['ima', 'いま'], ['quest', 'クエスト'], ['log', '記録'], ['kakunin', '確認']];
 // 作業ボード（2026-11-24）：?board で開くと、それだけを全画面に（作業用モニターに開きっぱなし）
 const MONITOR = /[?&]board\b/.test(location.search) || location.hash === '#board';
+const HAS_MADO = device() === 'phone';
+if (HAS_MADO) BOARDS.unshift(['mado', '窓']);
+if (HAS_MADO && !MONITOR) tab = 'mado';
 if (MONITOR) tab = 'ima'; // 全画面の見た目は「作業」を見ている間だけ（render で付け外し。下のバーは薄く残して他のボードへ行けるように・2026-11-25 v6-8）
 if (!BOARDS.some(b => b[0] === tab)) tab = 'ima';
 const kcHash = () => /^#kakunin(?:\/(?:doc\/)?[\w-]{1,64})?$/.test(location.hash) ? location.hash : '';
 const kcReading = () => tab === 'kakunin' && kcHash().startsWith('#kakunin/');
+let kcMadoOrigin = HAS_MADO && history.state?.kcMado === true;
 if (kcHash()) tab = 'kakunin';
 const S = { tasks: [], inbox: [], logs: [], ideas: [], meta: [], habits: [], goals: [], reviews: [] };
 const prefs = (() => { try { return JSON.parse(localStorage.getItem('shirube_prefs') || '{}'); } catch { return {}; } })();
@@ -289,25 +294,32 @@ function md(src = '', readDoc = false) {
 }
 
 /* ================= 画面 ================= */
-const views = { ima: viewIma, quest: viewQuest, log: viewLog, kakunin: viewKakunin };
-const disclosureKey = summary => summary.textContent;
-let lastKakuninMarkup = '';
+const views = { mado: viewMado, ima: viewIma, quest: viewQuest, log: viewLog, kakunin: viewKakunin };
+const disclosureKey = summary => summary.parentElement.dataset.disclosure || summary.textContent;
+let lastKakuninMarkup = '', lastMadoMarkup = '';
 function render() {
   document.body.classList.toggle('monitor', MONITOR && tab === 'ima');
   document.body.classList.toggle('kc-reading', kcReading());
+  document.body.classList.toggle('has-mado', HAS_MADO);
+  document.body.classList.toggle('mado-view', tab === 'mado');
   paintHud(); paintBand();
-  document.querySelectorAll('.dock button').forEach(b => { b.classList.toggle('on', b.dataset.tab === tab); b.setAttribute('aria-current', b.dataset.tab === tab ? 'page' : 'false'); });
+  document.querySelectorAll('.dock button').forEach(b => {
+    if (b.dataset.tab === 'mado') b.hidden = !HAS_MADO;
+    b.classList.toggle('on', b.dataset.tab === tab); b.setAttribute('aria-current', b.dataset.tab === tab ? 'page' : 'false');
+  });
   const drafts = {};
   document.querySelectorAll('#view [data-form] input[name], #view [data-form] textarea[name]').forEach(e => { if (e.type !== 'checkbox' && e.value && e.dataset.typed) drafts[e.closest('[data-form]').dataset.form + '|' + e.name] = e.value; });
   const openD = [...document.querySelectorAll('#view details[open] summary')].map(disclosureKey);
   const kx = $('#view .kanban')?.scrollLeft || 0;
   const markup = views[tab]();
-  if (tab !== 'kakunin' || markup !== lastKakuninMarkup) {
+  const prior = tab === 'kakunin' ? lastKakuninMarkup : tab === 'mado' ? lastMadoMarkup : null;
+  if (markup !== prior) {
     const readerFocused = document.activeElement?.id === 'kcReaderTitle';
     $('#view').innerHTML = markup;
     if (readerFocused) $('#kcReaderTitle')?.focus({ preventScroll: true });
   }
   lastKakuninMarkup = tab === 'kakunin' ? markup : '';
+  lastMadoMarkup = tab === 'mado' ? markup : '';
   for (const [k, v] of Object.entries(drafts)) { const [f, n] = k.split('|'); const e = $(`#view [data-form="${f}"] [name="${n}"]`); if (e) { e.value = v; e.dataset.typed = '1'; } }
   document.querySelectorAll('#view details summary').forEach(x => { if (openD.includes(disclosureKey(x))) x.parentElement.open = true; });
   const kb = $('#view .kanban'); if (kb && kx) kb.scrollLeft = kx;
@@ -1073,17 +1085,23 @@ const actions = {
   },
   'wb-ai'(id) {
     const x = workItems().all.find(i => i.id === id); if (!x) return;
-    const wb = meta('workboard'), ai = { ...(wb.ai || {}) }, cut = now() - 14 * 864e5;
-    for (const [k, v] of Object.entries(ai)) if ((v.at || 0) < cut) delete ai[k];
-    ai[id] = { text: x.text, at: now(), src: x.src, detail: [x.due ? `期限：${wbDue(x.due)}` : '', x.min ? `目安：${x.min}` : ''].filter(Boolean).join('・') };
-    write(store.set('meta', 'workboard', { ai })); buzz(10);
+    const value = { text: x.text, at: now(), src: x.src, detail: [x.due ? `期限：${wbDue(x.due)}` : '', x.min ? `目安：${x.min}` : ''].filter(Boolean).join('・') };
+    if (store.setMetaEntries) write(store.setMetaEntries([{ id: 'workboard', map: 'ai', key: id, value, pruneBefore: value.at - 14 * 864e5 }]));
+    else {
+      const wb = meta('workboard'), ai = { ...(wb.ai || {}) }, cut = now() - 14 * 864e5;
+      for (const [k, v] of Object.entries(ai)) if ((v.at || 0) < cut) delete ai[k];
+      write(store.set('meta', 'workboard', { ai: { ...ai, [id]: value } }));
+    }
+    buzz(10);
     toast('AIに送りました。1分ほどで VS Code に新しいタブが開きます', '取り消す', () => actions['wb-ai-cancel'](id));
   },
   'wb-ai-cancel'(id) {
     const wb = meta('workboard'), ai = { ...(wb.ai || {}) };
     if (!ai[id]) return;
-    ai[id] = { ...ai[id], cancel: true, cancelAt: now() };
-    write(store.set('meta', 'workboard', { ai })); buzz(8);
+    const value = { ...ai[id], cancel: true, cancelAt: now() };
+    if (store.setMetaEntries) write(store.setMetaEntries([{ id: 'workboard', map: 'ai', key: id, value }]));
+    else write(store.set('meta', 'workboard', { ai: { ...ai, [id]: value } }));
+    buzz(8);
   },
   'wb-now'(id) { write(store.set('meta', 'workboard', { pin: id })); buzz(8); scrollTo({ top: 0, behavior: 'smooth' }); },
   'wb-skip'(id) { const nx = workItems().all.find(i => i.id !== id); write(store.set('meta', 'workboard', { pin: nx ? nx.id : null })); buzz(8); },
@@ -1544,7 +1562,7 @@ const KC_LINK = '#kakunin/';
 const kcId = id => typeof id === 'string' && /^[\w-]{1,64}$/.test(id);
 const kcDocId = id => typeof id === 'string' && /^[a-f0-9]{16}$/.test(id);
 const kcLegacyDocKey = id => typeof id === 'string' && id.startsWith('status-kakunin-doc-');
-const kcHasIndex = data => data?.schema === 3 || data?.schema === 4;
+const kcHasIndex = data => [3, 4, 5].includes(data?.schema);
 let kcIndexLoad, kcDocLoad, kcShown = kcHash();
 let kcAllFilter = 'all', kcAllStoppedOpen = false;
 
@@ -1561,7 +1579,7 @@ function kcIndex() {
     kcReadFile('live/status-kakunin.json', value => {
       if (kcIndexLoad !== req) return;
       if (kcHasIndex(value)) req.data = value;
-      if (tab === 'kakunin' && !$('#dock').hidden) safeRender();
+      if (['mado', 'kakunin'].includes(tab) && !$('#dock').hidden) safeRender();
     });
   }
   return kcIndexLoad?.data;
@@ -1603,21 +1621,21 @@ function kcRows(data, key) {
   });
 }
 function kcAllRows(data) {
-  if (data?.schema !== 4 || !Array.isArray(data.all)) return [];
+  if (![4, 5].includes(data?.schema) || !Array.isArray(data.all)) return [];
   return data.all.flatMap(item => {
     if (!kcId(item?.id) || typeof item.task !== 'string' || !item.task.trim() ||
-        !['tree', 'atop'].includes(item.src) ||
-        !['area', 'due', 'dueKey', 'note', 'place'].every(key => item[key] == null || typeof item[key] === 'string')) return [];
+        !['tree', 'atop', 'proj'].includes(item.src) ||
+        !['area', 'due', 'dueKey', 'note', 'place', 'project', 'quest', 'who', 'status'].every(key => item[key] == null || typeof item[key] === 'string')) return [];
     const title = item.task.replace(/^【(?:期限切れ|止め|保留)(?=[】・：:（(\s])[^】]*】\s*/, '')
       .replace(/[`*]/g, '').trim() || item.task;
     return [{ ...item, key: 'all', title }];
   });
 }
-function kcRow(item) {
+function kcRow(item, fromMado = false) {
   const duration = Number.isInteger(item.minutes) ? `${item.minutes}分` : '';
   const allTask = item.key === 'all';
   const due = item.due ? (allTask && item.due === '期限なし' ? item.due : '期限 ' + item.due) : '';
-  const tags = (allTask ? [due || '期限なし', item.area, duration] : [duration, due, item.about || item.area]).filter(Boolean);
+  const tags = (allTask ? [due || '期限なし', fromMado ? madoProject(item) : item.area, fromMado ? madoTaskOwner(item) : duration, fromMado ? item.status || (item.stopped ? '保留' : '') : ''] : [duration, due, item.about || item.area]).filter(Boolean);
   if (allTask && item.overdue) tags.unshift('期限切れ');
   return `<a class="kc-item${item.action ? ' kc-action' : ''}${allTask ? ' kc-ledger-item' : ''}" href="${KC_LINK + item.id}" data-kc-nav data-kc-id="${item.id}">
     <span class="kc-item-text"><span class="kc-title">${esc(item.title)}</span>
@@ -1633,16 +1651,16 @@ function kcDoneRows(list) {
   }
   return [...groups].sort((a, b) => Number(b[1].some(item => item.action)) - Number(a[1].some(item => item.action)))
     .map(([name, items]) => `<div class="kc-group"><h3>${esc(name)}</h3>${items
-      .sort((a, b) => Number(!!b.action) - Number(!!a.action)).map(kcRow).join('')}</div>`).join('');
+      .sort((a, b) => Number(!!b.action) - Number(!!a.action)).map(item => kcRow(item)).join('')}</div>`).join('');
 }
 function kcSection(key, items, hasData) {
-  const rows = key === 'done' ? kcDoneRows(items) : items.map(kcRow).join('');
+  const rows = key === 'done' ? kcDoneRows(items) : items.map(item => kcRow(item)).join('');
   return `<section class="card kc-section"><h2>${KC_SECTIONS[key]}</h2>
     ${rows || `<p class="muted">${hasData ? '該当する項目はありません' : '取り込み待ち'}</p>`}
   </section>`;
 }
 function kcAllSection(items, hasData) {
-  const filtered = items.filter(item => kcAllFilter === 'all' || item.src === kcAllFilter);
+  const filtered = items.filter(item => kcAllFilter === 'all' || (item.src === 'atop') === (kcAllFilter === 'atop'));
   const ordered = filtered.sort((a, b) => Number(!!b.overdue) - Number(!!a.overdue) ||
     (a.dueKey || '9999-99-99').localeCompare(b.dueKey || '9999-99-99'));
   const active = ordered.filter(item => !item.stopped);
@@ -1652,8 +1670,8 @@ function kcAllSection(items, hasData) {
     <div class="kc-all-filters" role="group" aria-label="分野で絞る">
       ${Object.entries(KC_ALL_FILTERS).map(([key, label]) => `<button type="button" data-kc-filter="${key}" aria-pressed="${key === kcAllFilter}">${label}</button>`).join('')}
     </div>
-    ${active.map(kcRow).join('') || (!stopped.length ? `<p class="muted">${hasData ? '該当する項目はありません' : '取り込み待ち'}</p>` : '')}
-    ${stopped.length ? `<details class="kc-all-stopped"${kcAllStoppedOpen ? ' open' : ''}><summary>止めている物 ${stopped.length}件</summary>${stopped.map(kcRow).join('')}</details>` : ''}
+    ${active.map(item => kcRow(item)).join('') || (!stopped.length ? `<p class="muted">${hasData ? '該当する項目はありません' : '取り込み待ち'}</p>` : '')}
+    ${stopped.length ? `<details class="kc-all-stopped"${kcAllStoppedOpen ? ' open' : ''}><summary>止めている物 ${stopped.length}件</summary>${stopped.map(item => kcRow(item)).join('')}</details>` : ''}
   </section>`;
 }
 function kcReader(title, body, isDoc = false) {
@@ -1678,7 +1696,7 @@ function kcLook(look) {
   if (!entries.length) return '<p class="muted">見る物：この項目の文だけ</p>';
   return '<section class="kc-look"><h2>見るもの</h2>' + entries.join('') + '</section>';
 }
-function kcDetail(item) {
+function kcDetail(item, data) {
   const job = item.kind === 'job';
   const allTask = item.key === 'all';
   const what = item.task || item.what || (job
@@ -1689,6 +1707,7 @@ function kcDetail(item) {
       <div><dt>時間</dt><dd>${Number.isInteger(item.minutes) ? item.minutes + '分' : '記載なし'}</dd></div>
       <div><dt>期限</dt><dd>${esc(item.due || '記載なし')}${allTask && item.overdue ? '（期限切れ）' : ''}</dd></div>
       ${item.area ? `<div><dt>${allTask ? '分野' : '案件'}</dt><dd>${esc(item.area)}</dd></div>` : ''}
+      ${allTask && item.who ? `<div><dt>担い手</dt><dd>${esc(item.who)}</dd></div>` : ''}
       ${item.when ? `<div><dt>記録日時</dt><dd>${esc(item.when)}</dd></div>` : ''}
     </dl>
     <section><h2>${item.key === 'done' ? '何をしたか' : item.key === 'working' ? '何を調べているか' : '何をするか'}</h2>
@@ -1698,8 +1717,8 @@ function kcDetail(item) {
     ${allTask && item.note ? `<section><h2>メモ</h2><p>${esc(item.note)}</p></section>` : ''}
     ${allTask && item.place ? `<section><h2>置き場所</h2><p>${esc(item.place.replace(/`/g, ''))}</p></section>` : ''}
     ${!allTask || item.look?.length ? kcLook(item.look) : ''}
-    ${item.key === 'decide' ? '<p class="muted">承認ウィンドウ（7:30・20:00）か、この会話で返事してください</p>' : ''}
-    ${job ? '<p>Yes で続ける</p>' : ''}
+    ${item.key === 'decide' ? `<p class="muted">${kcMadoOrigin && madoCanAnswer(data, item.id) ? '窓の一覧に戻って返事できます' : job ? 'この会話で返事してください' : '承認ウィンドウ（7:30・20:00）で返事してください'}</p>` : ''}
+    ${job && !kcMadoOrigin ? '<p>Yes で続ける</p>' : ''}
   </div>`);
 }
 function viewKakunin() {
@@ -1718,16 +1737,229 @@ function viewKakunin() {
   const allTasks = kcAllRows(data);
   if (route) {
     const item = allTasks.find(item => item.id === route) || keys.flatMap(key => lists[key]).find(item => item.id === route);
-    if (item) return kcDetail(item);
+    if (item) return kcDetail(item, data);
     return kcReader('確認', `<p role="status">${data ? 'この項目は現在の一覧にありません。' : '一覧の取り込み待ちです。'}</p>`);
   }
   const total = lists.todo.reduce((sum, item) => sum + (Number.isInteger(item.minutes) ? item.minutes : 0), 0);
   return `<div class="wide kc-board">
     <p class="kc-summary">今やること ${lists.todo.length}件・合計 ${total}分／決めること ${lists.decide.length}件／AIがやったこと ${lists.done.length}件</p>
-    ${kcAllSection(allTasks, data?.schema === 4 && Array.isArray(data.all))}
+    ${kcAllSection(allTasks, [4, 5].includes(data?.schema) && Array.isArray(data.all))}
     ${keys.filter(key => key !== 'working' || lists[key].length).map(key => kcSection(key, lists[key], !!data)).join('')}
   </div>`;
 }
+
+/* ---- 窓 ---- */
+const MADO_UNDO = 10 * 60e3;
+const MADO_REASONS = ['要らない', '今じゃない', '違う'];
+const MADO_ANSWERS = { yes: 'Yes', no: 'No', hold: '保留' };
+const MADO_RECEIPT = '受付済み・Mac で AI が反映';
+const MADO_MODES = { all: '全体', project: 'プロジェクトごと' };
+const MADO_OWNERS = { me: '木村さん', ai: 'AI', all: '全部' };
+const MADO_DESTINATIONS = { ai: 'AIに頼む', task: 'やることに足す' };
+const MADO_TZ = 'Asia/Tokyo';
+const madoDate = new Intl.DateTimeFormat('ja-JP', { month: 'numeric', day: 'numeric', weekday: 'short', timeZone: MADO_TZ });
+const madoTime = new Intl.DateTimeFormat('ja-JP', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: MADO_TZ });
+let madoMode = 'all', madoOwner = 'all', madoNoId = '', madoDestination = 'ai';
+const madoSelectedProjects = { ai: '', task: '' };
+const madoOpenProjects = new Set();
+const madoProject = item => item.project || (item.src === 'atop' ? 'a-TOP' : '個人');
+const madoTaskOwner = item => item.who || (item.src === 'proj' ? '' : '木村さん');
+const madoApproval = item => (item?.kind === 'proposal' && /^P-\d{3}$/.test(item.decisionId)) ||
+  (item?.kind === 'system' && /^S-\d{3}$/.test(item.decisionId));
+const madoAnswer = id => meta('decide')[id];
+const madoReceived = answer => Object.hasOwn(MADO_ANSWERS, answer?.ans);
+const madoCanUndo = answer => madoReceived(answer) && Number.isFinite(answer.at) && now() < answer.at + MADO_UNDO;
+const madoEmpty = text => `<p class="muted">${text}</p>`;
+function madoButtons(values, active, action, label) {
+  return `<div class="mado-controls" role="group" aria-label="${label}">${Object.entries(values).map(([value, text]) =>
+    `<button type="button" data-act="${action}" data-v="${value}" aria-pressed="${active === value}">${text}</button>`).join('')}</div>`;
+}
+function madoCanAnswer(data, id) {
+  return !!store?.setMetaEntries && data?.schema === 5 && kcId(id) && Array.isArray(data.decide) &&
+    data.decide.some(item => item?.id === id && madoApproval(item));
+}
+function madoDecisions(data) {
+  const items = kcRows(data, 'decide').filter(madoApproval);
+  const answerFor = id => data?.schema === 5 ? madoAnswer(id) : null;
+  const waiting = items.filter(item => !madoReceived(answerFor(item.id))).length;
+  const rows = items.map(item => {
+    const answer = answerFor(item.id);
+    const canAnswer = madoCanAnswer(data, item.id);
+    let controls = '';
+    if (madoReceived(answer)) {
+      controls = `<div class="mado-receipt"><span role="status">${esc(MADO_ANSWERS[answer.ans])}${answer.reason ? `（${esc(answer.reason)}）` : ''}・${MADO_RECEIPT}</span>
+        ${canAnswer && madoCanUndo(answer) ? `<button class="btn sm" type="button" data-act="mado-undo" data-id="${item.id}">取り消す</button>` : ''}</div>`;
+    } else if (canAnswer) {
+      controls = `<div class="mado-actions">${Object.entries(MADO_ANSWERS).map(([key, label]) =>
+        `<button class="btn sm${key === 'yes' ? ' primary' : ''}" type="button" data-act="mado-decide" data-id="${item.id}" data-v="${key}"${key === 'no' ? ` aria-expanded="${madoNoId === item.id}"` : ''}>${label}</button>`).join('')}</div>`;
+      if (madoNoId === item.id) controls += `<div class="mado-actions" role="group" aria-label="No の理由">${MADO_REASONS.map(reason =>
+        `<button class="btn sm" type="button" data-act="mado-reason" data-id="${item.id}" data-v="${reason}">${reason}</button>`).join('')}</div>`;
+    }
+    return `<li class="mado-decision">${kcRow(item)}${controls}</li>`;
+  }).join('');
+  return `<section class="card kc-section"><h2>判断待ち（${waiting}件）</h2>
+    ${rows ? `<ul class="mado-decisions">${rows}</ul>` : madoEmpty(data ? 'いまはありません' : '取り込み待ち')}</section>`;
+}
+function madoGroup(items, nameOf) {
+  const groups = new Map();
+  for (const item of items) {
+    const name = nameOf(item);
+    if (!groups.has(name)) groups.set(name, []);
+    groups.get(name).push(item);
+  }
+  return groups;
+}
+function madoTasks(items, hasData) {
+  const ordered = items.filter(item => madoOwner === 'all' || (madoOwner === 'me'
+    ? madoTaskOwner(item).includes('木村')
+    : /\bAI\b/i.test(madoTaskOwner(item).normalize('NFKC'))))
+    .sort((a, b) => (a.dueKey || '9999-99-99').localeCompare(b.dueKey || '9999-99-99'));
+  const rows = list => list.map(item => kcRow(item, true)).join('');
+  const grouped = () => [...madoGroup(ordered, madoProject)].map(([project, list]) => `
+    <details class="mado-project" data-project="${esc(project)}" data-disclosure="${esc('mado:' + project)}"${madoOpenProjects.has(project) ? ' open' : ''}><summary>${esc(project)} <small>${list.length}件</small></summary>
+      ${[...madoGroup(list, item => item.quest || (item.src === 'atop' ? 'その他' : item.area || 'その他'))].map(([quest, tasks]) =>
+        `<div class="mado-quest"><h3>${esc(quest)}</h3>${rows(tasks)}</div>`).join('')}
+    </details>`).join('');
+  return `<section class="card kc-section"><h2>やること（${ordered.length}件）</h2>
+    ${madoButtons(MADO_MODES, madoMode, 'mado-mode', '表示')}
+    ${madoButtons(MADO_OWNERS, madoOwner, 'mado-owner', '担い手で絞る')}
+    <div class="mado-list">${(madoMode === 'all' ? rows(ordered) : grouped()) || madoEmpty(hasData ? '該当する項目はありません' : '取り込み待ち')}</div></section>`;
+}
+function madoGoalsPlan(data) {
+  const goals = (Array.isArray(data?.goals) ? data.goals : []).flatMap(group => {
+    if (typeof group?.title !== 'string' || !Array.isArray(group.goals)) return [];
+    return [`<div class="mado-quest"><h3>${esc(group.title)}</h3><ul class="mado-lines">${group.goals.filter(text => typeof text === 'string').map(text => `<li>${esc(text)}</li>`).join('')}</ul></div>`];
+  }).join('');
+  const events = (Array.isArray(data?.plan) ? data.plan : []).filter(item =>
+    typeof item?.start === 'string' && typeof item.end === 'string' && Date.parse(item.start) < Date.parse(item.end));
+  const plan = [...madoGroup(events, item => madoDate.format(new Date(item.start)))].map(([date, items]) =>
+    `<div class="mado-quest"><h3>${esc(date)}</h3><ul class="mado-plan">${items.map(item => {
+      const start = new Date(item.start), end = new Date(item.end);
+      const endDay = madoDate.format(end);
+      return `<li><time datetime="${esc(item.start)}">${madoTime.format(start)}</time>–<time datetime="${esc(item.end)}">${date === endDay ? '' : endDay + ' '}${madoTime.format(end)}</time> 予定</li>`;
+    }).join('')}</ul></div>`).join('');
+  return `<section class="card kc-section"><h2>目標と予定</h2>
+    <div class="mado-quest"><h3>目標</h3>${goals || madoEmpty(Array.isArray(data?.goals) ? '目標はありません' : '取り込み待ち')}</div>
+    <div class="mado-quest"><h3>今日から7日間</h3>${plan || madoEmpty(Array.isArray(data?.plan) ? '予定はありません' : '取り込み待ち')}</div></section>`;
+}
+function madoProjectOptions(data) {
+  const policy = globalThis.shirubeCommandPolicy;
+  const list = data?.schema === 5 && Array.isArray(data.projects) ? data.projects : [];
+  if (!policy?.isProjectId || !policy.isProjectLabel) return new Map();
+  return new Map(list.filter(project => policy.isProjectId(project?.id) && policy.isProjectLabel(project.label))
+    .map(({ id, label }) => [id, label]));
+}
+function madoProjectSelection(projects) {
+  for (const [destination, selected] of Object.entries(madoSelectedProjects)) {
+    if (selected && !projects.has(selected)) madoSelectedProjects[destination] = null;
+  }
+  return madoSelectedProjects[madoDestination];
+}
+function madoCommand(data) {
+  if (!store?.setMetaEntries) return `<section class="card kc-section"><h2>一言の指示</h2>${madoEmpty('同期にログインすると送れます')}</section>`;
+  const task = madoDestination === 'task';
+  const projects = madoProjectOptions(data);
+  const selected = madoProjectSelection(projects);
+  const choosing = selected === null || task && !selected;
+  const placeholder = selected === null ? '送り先を選び直してください' : '送り先を選んでください';
+  return `<section class="card kc-section"><h2>一言の指示</h2>
+    ${madoButtons(MADO_DESTINATIONS, madoDestination, 'mado-destination', '送り先')}
+    <form class="mado-quick" data-form="mado-command">
+      <label>プロジェクト${task ? '' : '（任意）'} <select name="project">
+        ${choosing ? `<option value="-" disabled selected>${placeholder}</option>` : ''}
+        ${task ? '' : `<option value=""${selected === '' ? ' selected' : ''}>指定なし</option>`}
+        ${[...projects].map(([id, label]) => `<option value="${esc(id)}"${id === selected ? ' selected' : ''}>${esc(label)}</option>`).join('')}</select></label>
+      ${task && !projects.size ? '<p class="muted" role="status">Mac から送り先が届くまでお待ちください</p>' : ''}
+      <p class="muted" id="mado-command-note">顧客の名前・連絡先は書かない（Mac で頼む）</p>
+      <div class="field mado-send"><input name="text" aria-label="${task ? '追加するやること' : '一言の指示'}" aria-describedby="mado-command-note" placeholder="${task ? '追加するやること' : 'AIに頼みたいこと'}" autocomplete="off" enterkeyhint="send" maxlength="160" required><button class="btn primary" type="submit">送る</button></div>
+    </form></section>`;
+}
+function viewMado() {
+  const data = kcIndex();
+  const all = kcAllRows(data);
+  const news = (Array.isArray(data?.news) ? data.news : []).filter(text => typeof text === 'string').slice(0, 5);
+  const updated = new Date(data?.updatedAt);
+  return `<div class="wide mado-board">
+    <header class="mado-head"><h1>窓</h1><p class="mado-updated">Mac からの最終受信 ${updated.getTime() > 0 ? `${madoDate.format(updated)} ${madoTime.format(updated)}` : '取り込み待ち'}${navigator.onLine ? '' : '・オフライン'}</p></header>
+    ${madoDecisions(data)}
+    ${madoTasks(all, Array.isArray(data?.all))}
+    ${madoGoalsPlan(data)}
+    <section class="card kc-section"><h2>最新情報</h2>${news.length ? `<ul class="mado-lines">${news.map(text => `<li>${esc(text)}</li>`).join('')}</ul>` : madoEmpty(Array.isArray(data?.news) ? '新しい情報はありません' : '取り込み待ち')}
+      <a class="btn sm mado-tutor" href="https://ruikimu1012-lgtm.github.io/ai-tutor/">AI家庭教師を開く</a></section>
+    ${madoCommand(data)}
+    <div class="mado-record"><button class="btn sm" data-act="mado-habits">日課</button><button class="btn sm" data-act="workout-open">筋トレ</button></div>
+  </div>`;
+}
+function saveMadoAnswer(id, ans, reason) {
+  if (!madoCanAnswer(kcIndex(), id)) return;
+  const answer = madoAnswer(id);
+  if (ans === 'cancel' ? !madoCanUndo(answer) : madoReceived(answer)) return;
+  const at = Math.max(now(), (answer?.at || 0) + 1);
+  const value = { ans, reason, at };
+  const cancels = Array.isArray(answer?.cancels) ? [...answer.cancels] : [];
+  if (ans === 'cancel') cancels.push({ at, of: answer.at });
+  // オフラインで押し直しても、前の回答の取り消しを Mac に届ける。
+  if (cancels.length) value.cancels = cancels;
+  madoNoId = '';
+  write(store.setMetaEntries([{ id: 'decide', key: id, value }]));
+  buzz(8);
+  toast(ans === 'cancel' ? '取り消しました' : MADO_RECEIPT);
+}
+Object.assign(actions, {
+  'mado-mode'(_, el) { madoMode = el.dataset.v; render(); $('[data-act="mado-mode"][aria-pressed="true"]')?.focus({ preventScroll: true }); },
+  'mado-owner'(_, el) { madoOwner = el.dataset.v; render(); $('[data-act="mado-owner"][aria-pressed="true"]')?.focus({ preventScroll: true }); },
+  'mado-destination'(_, el) {
+    if (!Object.hasOwn(MADO_DESTINATIONS, el.dataset.v)) return;
+    madoDestination = el.dataset.v;
+    render();
+    $('[data-act="mado-destination"][aria-pressed="true"]')?.focus({ preventScroll: true });
+  },
+  'mado-decide'(id, el) {
+    const ans = el.dataset.v;
+    if (ans === 'no') {
+      if (!madoCanAnswer(kcIndex(), id)) return;
+      madoNoId = madoNoId === id ? '' : id;
+      render();
+      $(`[data-act="mado-decide"][data-id="${id}"][data-v="no"]`)?.focus({ preventScroll: true });
+    } else if (ans === 'yes' || ans === 'hold') saveMadoAnswer(id, ans, '');
+  },
+  'mado-reason'(id, el) { if (MADO_REASONS.includes(el.dataset.v)) saveMadoAnswer(id, 'no', el.dataset.v); },
+  'mado-undo'(id) { saveMadoAnswer(id, 'cancel', ''); },
+  'mado-habits'() { setTab('ima'); $('.hstrip')?.scrollIntoView({ block: 'start' }); },
+});
+forms['mado-command'] = f => {
+  const input = f.elements.namedItem('text');
+  const task = madoDestination === 'task';
+  const text = input.value.trim();
+  const projectId = f.elements.namedItem('project').value;
+  const policy = globalThis.shirubeCommandPolicy;
+  if (policy.isPrivate(text)) {
+    toast('顧客の情報は Mac で頼んでください');
+    return;
+  }
+  if (!policy.isOneLine(text)) {
+    toast('160文字以内の一言を入力してください。区切り線（|）や空のチェック欄は使えません');
+    return;
+  }
+  const projects = madoProjectOptions(kcIndex());
+  const selected = madoProjectSelection(projects);
+  const project = projects.get(projectId);
+  if (selected === null || projectId !== selected || (task || projectId) && !project) {
+    if (selected === null) render();
+    toast(selected === null ? '送り先を選び直してください' : '送り先を選んでください');
+    return;
+  }
+  const key = 'mado-' + crypto.randomUUID(), at = now();
+  const value = { text, projectId, at, src: 'phone' };
+  if (!task) value.detail = project ? `プロジェクト：${project}` : '';
+  const id = task ? 'phone-tasks' : 'workboard';
+  const map = task ? 'entries' : 'ai';
+  write(store.setMetaEntries([{ id, map, key, value, pruneBefore: at - 14 * 864e5 }]));
+  input.value = '';
+  delete input.dataset.typed;
+  buzz(10);
+  toast(MADO_RECEIPT);
+};
 
 /* ---- いま気にする物（全モードで出す）：AIの確認待ち・判断待ち ---- */
 function attention() {
@@ -2126,10 +2358,10 @@ document.addEventListener('click', e => {
     if (kc.hasAttribute('data-kc-back')) kcBack();
     else {
       if (!kcReading()) {
-        boardScroll.kakunin = scrollY;
-        kcAllStoppedOpen = !!$('.kc-all-stopped')?.open;
+        boardScroll[tab] = scrollY;
+        if (tab === 'kakunin') kcAllStoppedOpen = !!$('.kc-all-stopped')?.open;
       }
-      history.pushState({ kcBack: true }, '', kc.getAttribute('href'));
+      history.pushState({ kcBack: true, kcMado: tab === 'mado' || kcMadoOrigin }, '', kc.getAttribute('href'));
       syncKakuninRoute();
     }
     return;
@@ -2146,9 +2378,15 @@ document.addEventListener('click', e => {
 });
 document.addEventListener('toggle', e => {
   if (e.target.matches('.kc-all-stopped') && e.target.isConnected) kcAllStoppedOpen = e.target.open;
+  if (e.target.matches('.mado-project') && e.target.isConnected) {
+    const { project } = e.target.dataset;
+    if (e.target.open) madoOpenProjects.add(project);
+    else madoOpenProjects.delete(project);
+  }
 }, true);
 document.addEventListener('input', e => { if (e.target.closest?.('#view [data-form]')) e.target.dataset.typed = '1'; });
 document.addEventListener('change', e => {
+  if (e.target.matches('[data-form="mado-command"] select')) madoSelectedProjects[madoDestination] = e.target.value;
   if (e.target.name === 'useScore') {
     const f = e.target.closest('form');
     f.querySelector('.judge-wrap').hidden = !e.target.checked; f.querySelector('.size-wrap').hidden = e.target.checked;
@@ -2170,7 +2408,7 @@ document.addEventListener('keydown', e => {
     return;
   }
   if (e.key === 'Escape') closeSheet();
-  if (e.target.matches('input,textarea') || e.metaKey || e.ctrlKey) return;
+  if (e.target.matches('input,textarea,select') || e.metaKey || e.ctrlKey) return;
   const map = { 0: 'ima', 1: 'ima', 2: 'quest', 3: 'log' };
   if (map[e.key]) setTab(map[e.key]);
   if (e.key === '4' && !sheetOpen) actions['inbox-open']();
@@ -2183,18 +2421,21 @@ function syncKakuninRoute() {
   const next = kcHash(), previous = kcShown;
   if (next === previous || $('#dock').hidden) return;
   kcShown = next;
+  const returningToMado = !next && kcMadoOrigin;
+  kcMadoOrigin = HAS_MADO && !!next && history.state?.kcMado === true;
   if (tab !== 'kakunin') {
     if (!next) return;
     boardScroll[tab] = scrollY;
     tab = 'kakunin';
   }
+  if (returningToMado) tab = 'mado';
   kcDocLoad = null;
   render();
   if (kcReading()) {
     scrollTo({ top: 0 });
     $('#kcReaderTitle')?.focus({ preventScroll: true });
   } else {
-    scrollTo({ top: boardScroll.kakunin || 0 });
+    scrollTo({ top: boardScroll[tab] || 0 });
     const id = previous.slice(KC_LINK.length);
     if (kcId(id)) $(`[data-kc-id="${id}"]`)?.focus({ preventScroll: true });
   }
@@ -2219,6 +2460,7 @@ function setTab(t, dir) {
     history.replaceState(null, '', location.pathname + location.search);
     kcShown = '';
     kcDocLoad = null;
+    kcMadoOrigin = false;
   }
   boardScroll[tab] = scrollY;
   const from = BOARDS.findIndex(b => b[0] === tab), to = BOARDS.findIndex(b => b[0] === t);
@@ -2230,7 +2472,7 @@ function stepBoard(d) { const i = BOARDS.findIndex(b => b[0] === tab); const j =
 // 左右のスワイプでボードを切り替える（縦のスクロールや横に流れる部品とは取り合わない）
 let sw = null;
 $('#view').addEventListener('touchstart', e => {
-  if (sheetOpen || e.touches.length > 1 || e.target.closest('input,textarea,.chips,.pixels,.mood-grid,.timer,.no-swipe')) { sw = null; return; }
+  if (sheetOpen || e.touches.length > 1 || e.target.closest('input,textarea,select,.chips,.pixels,.mood-grid,.timer,.no-swipe')) { sw = null; return; }
   sw = { x: e.touches[0].clientX, y: e.touches[0].clientY, t: Date.now() };
 }, { passive: true });
 $('#view').addEventListener('touchend', e => {
@@ -2445,9 +2687,12 @@ $('#fab').onclick = () => actions['add-open']();
 /* ================= ログイン ================= */
 function gate() {
   kcIndexLoad = kcDocLoad = undefined;
-  lastKakuninMarkup = '';
+  lastKakuninMarkup = lastMadoMarkup = '';
   S.meta = S.meta.filter(item => item.id !== 'status-kakunin' && !kcLegacyDocKey(item.id));
-  document.body.classList.remove('kc-reading');
+  document.body.classList.remove('kc-reading', 'mado-view');
+  madoNoId = madoSelectedProjects.ai = madoSelectedProjects.task = '';
+  madoDestination = 'ai';
+  madoOpenProjects.clear();
   $('#dock').hidden = true; $('#fab').hidden = true; $('.hud').classList.add('dim');
   $('#view').innerHTML = `<div class="gate"><section class="card">
     <img src="icon.svg" alt="" width="64" height="64" class="gate-icon"><h1>シルベ</h1><p class="muted">自分専用の相棒アプリ</p>
@@ -2466,7 +2711,10 @@ forms.login = f => {
 };
 
 /* ================= 起動 ================= */
-const online = () => { $('#net').hidden = navigator.onLine; };
+const online = () => {
+  $('#net').hidden = navigator.onLine;
+  if (tab === 'mado' && store?.user) safeRender();
+};
 addEventListener('online', online); addEventListener('offline', online);
 paintSky(); online();
 let lastDay = dkey();
@@ -2475,7 +2723,7 @@ setInterval(() => {
   if (dkey() !== lastDay) {
     lastDay = dkey();
     safeRender();
-  } else if ((tab === 'ima' && !sheetOpen)
+  } else if (((tab === 'ima' || tab === 'mado') && !sheetOpen)
       || (tab === 'kakunin' && !kcHasIndex(meta('status-kakunin')) && !kcHash().startsWith(KC_LINK + 'doc/'))) {
     safeRender();
   }
@@ -2487,10 +2735,10 @@ let raf, pending = false;
 function safeRender() {
   if ($('#dock').hidden) return;
   const a = document.activeElement;
-  if ((a && a.closest('#view') && /INPUT|TEXTAREA/.test(a.tagName)) || dragging) { pending = true; paintHud(); return; }
+  if ((a && a.closest('#view') && /INPUT|TEXTAREA|SELECT/.test(a.tagName)) || dragging) { pending = true; paintHud(); return; }
   pending = false; render();
 }
-document.addEventListener('focusout', () => setTimeout(() => { if (pending && !document.activeElement?.closest?.('#view input, #view textarea')) safeRender(); }, 60));
+document.addEventListener('focusout', () => setTimeout(() => { if (pending && !document.activeElement?.closest?.('#view input, #view textarea, #view select')) safeRender(); }, 60));
 
 function showError(e) {
   loadErr = 'データを読み込めませんでした。データは消えていません。ネットの状態を確かめて、アプリを開き直してください' + (e?.code ? `（${e.code}）` : '');
